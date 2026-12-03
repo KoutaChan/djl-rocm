@@ -70,6 +70,17 @@ specializations remain available, odd widths guard their tails, and widths beyon
 register budget retain the streaming implementation. Shape support alone does not establish a
 speedup: compare the relevant row counts, widths, dtypes, and gradient modes on the target device.
 
+### Packed relation attention
+
+The forward and backward kernels of packed relation attention are one source for HIP and CUDA.
+`djl_pytorch_packed_relation_attention_kernels.h` holds the device kernels and
+`djl_pytorch_packed_relation_attention_impl.inc` their launch code, included by the thin `.hip` and
+`_cuda.cu` entry points; `djl_pytorch_fusion_backend.h` supplies the runtime, the launch and the
+device trap. Inference and training use these kernels on both backends. The backward pass reads the
+attention probabilities and the FP32 output kept by the forward pass, so training memory does not
+grow with relation or value tensors per (row, query, key) triple. There is no portable GPU path:
+more than 4096 keys or 256 features per head are rejected.
+
 ### Adding a functional kernel
 
 1. Define the operation's contract and portable ATen reference in its existing operation `.h` and

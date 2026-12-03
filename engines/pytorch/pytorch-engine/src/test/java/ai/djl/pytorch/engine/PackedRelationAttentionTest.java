@@ -26,6 +26,12 @@ public class PackedRelationAttentionTest {
     private static final int A = 4;
     private static final int H = 2;
     private static final float SCALE = 0.7f;
+    private static final int WIDE_B = 3;
+    private static final int WIDE_Q = 5;
+    private static final int WIDE_K = 150;
+    private static final int WIDE_H = 2;
+    private static final int WIDE_F = 80;
+    private static final int WIDE_ROWS = 100;
 
     @Test
     public void cpuReferenceAndGradients() {
@@ -88,7 +94,7 @@ public class PackedRelationAttentionTest {
     }
 
     @Test
-    public void rocmMatchesCpuWhenAvailable() {
+    public void gpuMatchesCpuWhenAvailable() {
         if (Engine.getInstance().getGpuCount() == 0) {
             return;
         }
@@ -98,6 +104,37 @@ public class PackedRelationAttentionTest {
         assertClose(gpu.output, cpu.output, 2e-5f);
         for (int i = 0; i < 3; i++) {
             assertClose(gpu.gradients[i], cpu.gradients[i], 5e-5f);
+        }
+    }
+
+    /**
+     * Checks the GPU kernels where a kernel block passes over its keys, head features and table
+     * rows more than once, with a short last segment and rows of full, partial and no valid keys.
+     */
+    @Test
+    public void gpuMatchesCpuBeyondOneBlockWhenAvailable() {
+        if (Engine.getInstance().getGpuCount() == 0) {
+            return;
+        }
+        DataType[] dtypes = {DataType.FLOAT32, DataType.FLOAT16, DataType.BFLOAT16};
+        float[] tolerances = {2e-5f, 2e-3f, 1.6e-2f};
+        for (int i = 0; i < dtypes.length; i++) {
+            Result cpu = runWide(Device.cpu(), dtypes[i]);
+            Result gpu = runWide(Device.gpu(), dtypes[i]);
+            assertRelativelyClose(gpu.output, cpu.output, tolerances[i], dtypes[i] + " output");
+            for (int tensor = 0; tensor < 3; tensor++) {
+                assertRelativelyClose(
+                        gpu.gradients[tensor],
+                        cpu.gradients[tensor],
+                        tolerances[i],
+                        dtypes[i] + " gradient " + tensor);
+            }
+            // The last row has no valid key.
+            int padding = (WIDE_B - 1) * WIDE_Q * WIDE_H * WIDE_F;
+            for (int index = padding; index < gpu.output.length; index++) {
+                Assert.assertEquals(gpu.output[index], 0f);
+                Assert.assertEquals(gpu.gradients[0][index], 0f);
+            }
         }
     }
 
@@ -168,6 +205,72 @@ public class PackedRelationAttentionTest {
         }
     }
 
+    private static Result runWide(Device device, DataType dtype) {
+        int width = WIDE_H * WIDE_F;
+        int segments = (WIDE_ROWS + 15) / 16;
+        int words = (segments + 3) / 4;
+        float[] query = wave(WIDE_B * WIDE_Q * width, 0.37, 1f);
+        float[] memory = wave(WIDE_B * WIDE_K * 2 * width, 0.61, 1f);
+        float[] relations = wave(WIDE_ROWS * (WIDE_H + width), 0.83, 0.2f);
+        float[] weights = wave(WIDE_B * WIDE_Q * width, 1.19, 1f);
+        // Every key of the first row is valid, two of three of the second row and none of the last.
+        int[] valid = new int[WIDE_B * WIDE_K];
+        for (int key = 0; key < WIDE_K; key++) {
+            valid[key] = 1;
+            valid[WIDE_K + key] = key % 3 == 0 ? 0 : 1;
+        }
+        short[] codes = new short[WIDE_B * WIDE_Q * WIDE_K * words];
+        for (int pair = 0; pair < WIDE_B * WIDE_Q * WIDE_K; pair++) {
+            for (int segment = 0; segment < segments; segment++) {
+                int code = (pair * 7 + segment * 3) % Math.min(16, WIDE_ROWS - segment * 16);
+                codes[pair * words + segment / 4] |= (short) (code << ((segment % 4) * 4));
+            }
+        }
+        Engine engine = Engine.getInstance();
+        try (NDManager manager = engine.newBaseManager(device)) {
+            Shape rows = new Shape(WIDE_B, WIDE_Q, width);
+            NDArray q = manager.create(query, rows).toType(dtype, false);
+            NDArray kv =
+                    manager.create(memory, new Shape(WIDE_B, WIDE_K, 2L * width))
+                            .toType(dtype, false);
+            NDArray table =
+                    manager.create(relations, new Shape(WIDE_ROWS, WIDE_H + width))
+                            .toType(dtype, false);
+            NDArray weight = manager.create(weights, rows).toType(dtype, false);
+            NDArray mask = manager.create(valid, new Shape(WIDE_B, WIDE_K));
+            NDArray packed =
+                    manager.create(
+                            ShortBuffer.wrap(codes),
+                            new Shape(WIDE_B, WIDE_Q, WIDE_K, words),
+                            DataType.INT16);
+            q.setRequiresGradient(true);
+            kv.setRequiresGradient(true);
+            table.setRequiresGradient(true);
+            NDArray output;
+            try (GradientCollector collector = engine.newGradientCollector()) {
+                output =
+                        NDArrays.packedRelationScaledDotProductAttention(
+                                q, kv, mask, packed, table, WIDE_H, 16, SCALE);
+                collector.backward(output.mul(weight).sum());
+            }
+            return new Result(
+                    output.toType(DataType.FLOAT32, false).toFloatArray(),
+                    new float[][] {
+                        q.getGradient().toType(DataType.FLOAT32, false).toFloatArray(),
+                        kv.getGradient().toType(DataType.FLOAT32, false).toFloatArray(),
+                        table.getGradient().toType(DataType.FLOAT32, false).toFloatArray()
+                    });
+        }
+    }
+
+    private static float[] wave(int length, double step, float amplitude) {
+        float[] values = new float[length];
+        for (int i = 0; i < length; i++) {
+            values[i] = (float) Math.sin(step * i + length) * amplitude;
+        }
+        return values;
+    }
+
     private static float[] reference(float[][] data) {
         short[] codes = codes();
         float[] out = new float[B * Q * A];
@@ -223,6 +326,21 @@ public class PackedRelationAttentionTest {
         for (int i = 0; i < actual.length; i++) {
             Assert.assertTrue(Float.isFinite(actual[i]), "non-finite value at " + i);
             Assert.assertEquals(actual[i], expected[i], tolerance, "element " + i);
+        }
+    }
+
+    /** Compares within a tolerance relative to the largest expected magnitude. */
+    private static void assertRelativelyClose(
+            float[] actual, float[] expected, float tolerance, String name) {
+        Assert.assertEquals(actual.length, expected.length);
+        float largest = 0;
+        for (float value : expected) {
+            largest = Math.max(largest, Math.abs(value));
+        }
+        Assert.assertTrue(largest > 0, name + " is all zero");
+        for (int i = 0; i < actual.length; i++) {
+            Assert.assertEquals(
+                    actual[i], expected[i], tolerance * largest, name + " element " + i);
         }
     }
 

@@ -53,6 +53,8 @@ inline void MemsetAsync(
 
 #define DJL_FUSION_LAUNCH_KERNEL(kernel, grid, block, shared, stream, ...) \
   hipLaunchKernelGGL((kernel), grid, block, shared, stream, __VA_ARGS__)
+// Stops a kernel that reads invalid data, also in a build without assertions.
+#define DJL_FUSION_KERNEL_TRAP() __builtin_trap()
 
 #else
 
@@ -97,6 +99,7 @@ __device__ inline T ShuffleDown(T value, unsigned int delta, int width) {
   (kernel)<<<grid, block, shared, stream>>>(__VA_ARGS__)
 #define __shfl ::djl::pytorch::fusion::backend::Shuffle
 #define __shfl_down ::djl::pytorch::fusion::backend::ShuffleDown
+#define DJL_FUSION_KERNEL_TRAP() __trap()
 
 #endif  // defined(__CUDACC__)
 

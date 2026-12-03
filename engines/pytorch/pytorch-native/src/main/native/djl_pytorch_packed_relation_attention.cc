@@ -295,7 +295,9 @@ class PackedRelationCpuFunction : public torch::autograd::Function<PackedRelatio
   }
 };
 
-#if defined(DJL_USE_ROCM_KERNELS)
+#if defined(DJL_USE_ROCM_KERNELS) || defined(DJL_USE_CUDA_KERNELS)
+// Packed relation attention on the GPU with the fused kernels. The backward pass reads the probabilities and the FP32
+// output that the forward pass kept.
 class PackedRelationFunction
     : public torch::autograd::Function<PackedRelationFunction> {
  public:
@@ -305,8 +307,7 @@ class PackedRelationFunction
                                const torch::Tensor& codes,
                                const torch::Tensor& table, int64_t heads,
                                int64_t entries, double scale) {
-    auto result = rocm::packed_relation_forward(q, kv, mask, codes, table,
-                                                heads, entries, scale, true);
+    auto result = packed_relation_forward(q, kv, mask, codes, table, heads, entries, scale, true);
     ctx->save_for_backward(
         {q, kv, mask, codes, table, result.probabilities, result.float_output});
     ctx->saved_data["heads"] = heads;
@@ -318,10 +319,8 @@ class PackedRelationFunction
       torch::autograd::AutogradContext* ctx,
       torch::autograd::variable_list outputs) {
     auto x = ctx->get_saved_variables();
-    auto gradients = rocm::packed_relation_backward(
-        x[0], x[1], x[2], x[3], x[4], x[5], x[6], outputs[0].contiguous(),
-        ctx->saved_data["heads"].toInt(), ctx->saved_data["entries"].toInt(),
-        ctx->saved_data["scale"].toDouble());
+    auto gradients = packed_relation_backward(x[0], x[1], x[2], x[3], x[4], x[5], x[6], outputs[0].contiguous(),
+        ctx->saved_data["heads"].toInt(), ctx->saved_data["entries"].toInt(), ctx->saved_data["scale"].toDouble());
     return {gradients[0], gradients[1],    torch::Tensor(), torch::Tensor(),
             gradients[2], torch::Tensor(), torch::Tensor(), torch::Tensor()};
   }
@@ -357,7 +356,7 @@ torch::Tensor packed_relation_attention(const torch::Tensor& q, const torch::Ten
     }
     return output.to(q.scalar_type());
   }
-#if defined(DJL_USE_ROCM_KERNELS)
+#if defined(DJL_USE_ROCM_KERNELS) || defined(DJL_USE_CUDA_KERNELS)
   auto query = q.contiguous();
   auto memory = kv.contiguous();
   auto valid = mask.ne(0).contiguous();
@@ -371,13 +370,9 @@ torch::Tensor packed_relation_attention(const torch::Tensor& q, const torch::Ten
     return PackedRelationFunction::apply(query, memory, valid, packed,
                                          relations, heads, entries, scale);
   }
-  return rocm::packed_relation_forward(query, memory, valid, packed, relations,
-                                       heads, entries, scale, false)
-      .output;
+  return packed_relation_forward(query, memory, valid, packed, relations, heads, entries, scale, false).output;
 #else
-  TORCH_CHECK(
-      false,
-      "packed relation GPU attention requires the ROCm native kernel build");
+  TORCH_CHECK(false, "packed relation GPU attention requires a ROCm or CUDA native kernel build");
 #endif
 }
 }  // namespace djl::pytorch

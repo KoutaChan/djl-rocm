@@ -1,12 +1,14 @@
 /* Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
  * SPDX-License-Identifier: Apache-2.0 */
 #pragma once
-#include <hip/hip_runtime.h>
-
 #include <cmath>
 #include <cstdint>
 
-namespace djl::pytorch::rocm::packed_relation_detail {
+#include "djl_pytorch_fusion_backend.h"
+
+// The forward and backward kernels of packed relation attention. ROCm and CUDA compile this one source; the device
+// runtime, the launch and the trap come from the fusion backend.
+namespace djl::pytorch::packed_relation_detail {
 constexpr int kThreads = 64;
 
 struct Layout {
@@ -29,7 +31,7 @@ __device__ int relation_index(const int16_t* codes, int64_t pair, int segment,
   if (code >= l.entries || index >= l.rows) {
     // Keep bounds enforcement in Release (-DNDEBUG) without synchronizing
     // device codes back to the host before every attention operation.
-    __builtin_trap();
+    DJL_FUSION_KERNEL_TRAP();
   }
   return index;
 }
@@ -228,4 +230,4 @@ __global__ void backward_kernel(const scalar_t* q, const scalar_t* kv,
   }
 }
 
-}  // namespace djl::pytorch::rocm::packed_relation_detail
+}  // namespace djl::pytorch::packed_relation_detail
