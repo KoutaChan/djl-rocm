@@ -8,6 +8,7 @@
 #include <c10/util/ScopeExit.h>
 #include <torch/csrc/autograd/autograd.h>
 #include <torch/csrc/autograd/custom_function.h>
+#include <torch/torch.h>
 
 #include <algorithm>
 #include <cmath>

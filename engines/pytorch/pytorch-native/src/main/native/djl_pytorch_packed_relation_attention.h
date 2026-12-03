@@ -2,7 +2,10 @@
  * SPDX-License-Identifier: Apache-2.0 */
 #pragma once
 
-#include <torch/torch.h>
+#include <torch/types.h>
+
+#include <cstdint>
+#include <vector>
 
 namespace djl::pytorch {
 // The CPU computes whole rows with at most block_triples (row, query, key) triples at a time.
